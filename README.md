@@ -67,3 +67,9 @@ sh-render-profiler report --gpu examples/detailed-gpu.csv --telemetry examples/t
 ```
 
 `profile` 运行 FAT 时自动采集 NVIDIA 遥测。没有 `nvidia-smi` 时仍可产出已有的 CPU 和渲染统计，并标记遥测缺失。也能独立运行 `report` 汇总 PresentMon、GPU 阶段、FAT 与遥测。
+
+## 开发者附属模组 (Forge 1.20.1)
+
+[`modules/shanhai_dev`](modules/shanhai_dev) 迁入自 [`dishanhai_dev`](https://github.com/dishanhai/dishanhai_dev)，保留原 Git 提交历史。它提供 GTSH 的开发者命令和 GuideME 热重载，与 Rust 渲染分析器独立。
+
+旧仓库只提交了源码和资源，没有 Gradle 构建脚本或 Wrapper。原文档中的构建命令适用于另行配好的 Forge 开发工程；本次迁移未新增独立构建能力。旧仓库提交过的 `bin/` 编译产物保存在历史中，不纳入当前源码目录。
