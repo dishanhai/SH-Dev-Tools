@@ -1,0 +1,9 @@
+scene,metric,kind,ms
+Demo,Kerr trace,pass,7.1
+Demo,Kerr trace,pass,6.3
+Demo,Composite,pass,3.2
+Demo,Composite,pass,3.8
+Demo,Game swap,present,16
+Demo,Game swap,present,24
+Demo,Rendering,frame,14
+Demo,Rendering,frame,19

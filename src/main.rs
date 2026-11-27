@@ -1,12 +1,15 @@
 mod fat;
 mod gpu;
+mod presentmon;
+mod telemetry;
 
 use gpu::{Kind, Metrics, median, p95};
 use std::{collections::BTreeMap, env, fmt::Write, fs, path::Path, process::ExitCode};
 
 const HELP: &str = "sh-render-profiler
-  report --gpu FILE [--baseline FILE] [--fat-report JSON] [--fps N] [--out FILE]
-  profile --capture-dir NEW_DIR [--fat EXE] [--project DIR] [--duration SECS] -- COMMAND [ARGS...]
+  report [--gpu FILE] [--presentmon CSV] [--pid N] [--telemetry CSV] [--baseline FILE] [--fat-report JSON] [--fps N] [--out FILE]
+  profile --capture-dir NEW_DIR [--fat EXE] [--project DIR] [--duration SECS] [--interval-ms N] [--nvidia-smi EXE] -- COMMAND [ARGS...]
+  sample --seconds N --out FILE [--interval-ms N] [--nvidia-smi EXE]
 
 GPU input: scene,metric,kind,ms CSV, or a supported GTSH probe log.
 profile launches FAT once and preserves its JSON. Set the workload to write GPU CSV to
@@ -52,7 +55,7 @@ fn render(
 ) -> String {
     let budget = 1000. / fps;
     let mut out = format!(
-        "# Render performance\n\nTarget: {fps} FPS ({budget:.3} ms/frame). Budget is evaluated only on raw full-frame samples.\n"
+        "# Render performance\n\nTarget: {fps} FPS ({budget:.3} ms/frame). Budget checks use raw GPU frame timings and separate present/display interval checks.\n"
     );
     if let Some(cpu) = cpu {
         out.push_str("\n## CPU hotspots (Fast Anything)\n\n");
@@ -70,12 +73,16 @@ fn render(
             out.push_str("\nNo hotspots reported by FAT.\n");
         }
     }
+    out.push_str(&details(metrics, budget));
     out.push_str("\n## GPU timings\n\nRaw rows show sample median/p95. Probe summaries may already be averages or medians; their p95 is not inferred. Pass times may overlap and are not added.\n\n");
     out.push_str("| Scene | Metric | Kind | n | Median ms | P95 ms | Over budget | Baseline Δ ms |\n| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |\n");
     for ((scene, metric, kind), series) in metrics {
+        if matches!(kind, Kind::Present | Kind::Display) {
+            continue;
+        }
         let samples = &series.samples;
         let mid = median(samples);
-        let tail = if *kind == Kind::Summary {
+        let tail = if matches!(kind, Kind::Summary | Kind::StageSummary) {
             "—".into()
         } else {
             format!("{:.3}", p95(samples))
@@ -116,9 +123,38 @@ fn render(
 fn report(items: &[String]) -> Result<(), String> {
     let opts = arguments(
         items,
-        &["--gpu", "--baseline", "--fat-report", "--fps", "--out"],
+        &[
+            "--gpu",
+            "--baseline",
+            "--fat-report",
+            "--fps",
+            "--out",
+            "--presentmon",
+            "--pid",
+            "--telemetry",
+        ],
     )?;
-    let (metrics, skipped) = gpu_input(opts.get("--gpu").ok_or("report requires --gpu")?)?;
+    if !opts.contains_key("--gpu")
+        && !opts.contains_key("--presentmon")
+        && !opts.contains_key("--telemetry")
+    {
+        return Err("report needs --gpu, --presentmon or --telemetry".into());
+    }
+    let (mut metrics, skipped) = opts
+        .get("--gpu")
+        .map(|p| gpu_input(p))
+        .transpose()?
+        .unwrap_or_default();
+    let pid = opts
+        .get("--pid")
+        .map(|s| s.parse())
+        .transpose()
+        .map_err(|_| "--pid must be a process ID")?;
+    if let Some(path) = opts.get("--presentmon") {
+        presentmon::import(&String::from_utf8_lossy(&read(path)?), pid, &mut metrics)?;
+    } else if pid.is_some() {
+        return Err("--pid requires --presentmon".into());
+    }
     let previous = opts
         .get("--baseline")
         .map(|p| gpu_input(p).map(|r| r.0))
@@ -139,7 +175,10 @@ fn report(items: &[String]) -> Result<(), String> {
     if skipped > 0 {
         eprintln!("Skipped {skipped} non-timing log lines.");
     }
-    let markdown = render(&metrics, previous.as_ref(), cpu.as_deref(), fps);
+    let mut markdown = render(&metrics, previous.as_ref(), cpu.as_deref(), fps);
+    if let Some(path) = opts.get("--telemetry") {
+        markdown.push_str(&telemetry_input(Path::new(path))?);
+    }
     if let Some(out) = opts.get("--out") {
         write_new(Path::new(out), markdown.as_bytes())?;
     } else {
@@ -167,7 +206,18 @@ fn profile(items: &[String]) -> Result<(), String> {
     if command.is_empty() {
         return Err("profile needs -- COMMAND".into());
     }
-    let opts = arguments(opts, &["--capture-dir", "--fat", "--project", "--duration"])?;
+    let opts = arguments(
+        opts,
+        &[
+            "--capture-dir",
+            "--fat",
+            "--project",
+            "--duration",
+            "--interval-ms",
+            "--nvidia-smi",
+        ],
+    )?;
+    let sample_interval = interval(opts.get("--interval-ms"))?;
     let dir = Path::new(
         opts.get("--capture-dir")
             .ok_or("profile needs --capture-dir NEW_DIR")?,
@@ -185,24 +235,168 @@ fn profile(items: &[String]) -> Result<(), String> {
         .map(String::as_str)
         .unwrap_or("fast-anything");
     let duration = opts.get("--duration").map(String::as_str);
-    let cpu = fat::capture(exe, project, duration, command, &report_path, &csv)?;
+    let telemetry_path = dir.join("telemetry.csv");
+    let sampler =
+        telemetry::Sampler::start(telemetry_path.clone(), sensor_exe(&opts), sample_interval);
+    let cpu = fat::capture(exe, project, duration, command, &report_path, &csv);
+    let sensor = sampler
+        .finish()
+        .and_then(|_| telemetry_input(&telemetry_path));
+    if let Err(e) = &sensor {
+        eprintln!("GPU telemetry unavailable or incomplete: {e}");
+    }
+    let cpu = cpu?;
     println!(
         "FAT capture: {} ({} hotspots)",
         report_path.display(),
         cpu.len()
     );
-    if csv.is_file() {
-        let (metrics, _) = gpu_input(csv.to_str().ok_or("GPU CSV path is not UTF-8")?)?;
-        let markdown = render(&metrics, None, Some(&cpu), 60.);
-        let output = dir.join("report.md");
-        write_new(&output, markdown.as_bytes())?;
-        println!("Combined report: {}", output.display());
+    let metrics = if csv.is_file() {
+        gpu_input(csv.to_str().ok_or("GPU CSV path is not UTF-8")?)?.0
     } else {
         println!(
-            "No GPU CSV emitted. Run report --gpu FILE --fat-report JSON to combine a separate capture."
+            "No render timings emitted. Use report --gpu FILE or --presentmon CSV to add timings."
         );
+        Metrics::new()
+    };
+    let mut markdown = render(&metrics, None, Some(&cpu), 60.);
+    match sensor {
+        Ok(data) => markdown.push_str(&data),
+        Err(_) => markdown.push_str("\nGPU telemetry unavailable or incomplete in this capture.\n"),
     }
+    let output = dir.join("report.md");
+    write_new(&output, markdown.as_bytes())?;
+    println!("Combined report: {}", output.display());
     Ok(())
+}
+
+fn details(metrics: &Metrics, budget: f64) -> String {
+    let mut out = String::from("\n## Frame cadence (FPS)\n\n");
+    let cadence: Vec<_> = metrics
+        .iter()
+        .filter(|((_, _, kind), _)| matches!(kind, Kind::Present | Kind::Display))
+        .collect();
+    if cadence.is_empty() {
+        out.push_str("No present/display intervals captured. GPU execution times are not FPS.\n");
+    } else {
+        out.push_str("Present and displayed cadence are reported separately. Mean FPS is 1000 / mean interval; 1% tail is 1000 / P99 interval.\n\n| Scene | Source | Intervals | Mean FPS | 1% tail FPS | P95 interval ms | Over target interval |\n| --- | --- | ---: | ---: | ---: | ---: | ---: |\n");
+        for ((scene, label, kind), series) in cadence {
+            let v = &series.samples;
+            let slow = v.iter().filter(|value| **value > budget).count();
+            let _ = writeln!(
+                out,
+                "| {} | {} ({kind:?}) | {} | {:.2} | {:.2} | {:.3} | {slow}/{} |",
+                clean(scene),
+                clean(label),
+                v.len(),
+                1000. / gpu::mean(v),
+                1000. / gpu::percentile(v, 99),
+                p95(v),
+                v.len()
+            );
+        }
+    }
+    out.push_str("\n## Expensive GPU stages\n\n");
+    let mut stages: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+    for ((scene, label, kind), series) in metrics {
+        if matches!(kind, Kind::Pass | Kind::StageSummary) {
+            let values = &series.samples;
+            let aggregate = *kind == Kind::StageSummary;
+            let cost = if aggregate {
+                median(values)
+            } else {
+                gpu::mean(values)
+            };
+            stages
+                .entry(scene)
+                .or_default()
+                .push((label, cost, values, aggregate));
+        }
+    }
+    if stages.is_empty() {
+        out.push_str("No stage markers available. Device utilization alone cannot attribute cost to a render pass.\n");
+    } else {
+        out.push_str("Ranked per scene and sample type. Budget share compares one stage's typical cost with the target frame budget. Stages may overlap or nest; shares do not add up to a frame.\n\n| Scene | Rank | Stage | Data | n | Typical ms | P95 ms | Budget share |\n| --- | ---: | --- | --- | ---: | ---: | ---: | ---: |\n");
+        for (scene, rows) in &mut stages {
+            rows.sort_by(|a, b| {
+                a.3.cmp(&b.3)
+                    .then_with(|| b.1.total_cmp(&a.1))
+                    .then_with(|| a.0.cmp(b.0))
+            });
+            let mut ranks = [0, 0];
+            for (label, cost, values, aggregate) in rows {
+                ranks[*aggregate as usize] += 1;
+                let rank = ranks[*aggregate as usize];
+                let tail = if *aggregate {
+                    "—".into()
+                } else {
+                    format!("{:.3}", p95(values))
+                };
+                let source = if *aggregate {
+                    "probe summary"
+                } else {
+                    "sample mean"
+                };
+                let _ = writeln!(
+                    out,
+                    "| {} | {rank} | {} | {source} | {} | {cost:.3} | {tail} | {:.1}% |",
+                    clean(scene),
+                    clean(label),
+                    values.len(),
+                    100. * (*cost / budget)
+                );
+            }
+        }
+    }
+    out
+}
+
+fn interval(value: Option<&String>) -> Result<std::time::Duration, String> {
+    let ms: u64 = value
+        .map(String::as_str)
+        .unwrap_or("500")
+        .parse()
+        .map_err(|_| "--interval-ms must be an integer in 200..=10000")?;
+    if !(200..=10000).contains(&ms) {
+        return Err("--interval-ms must be in 200..=10000".into());
+    }
+    Ok(std::time::Duration::from_millis(ms))
+}
+
+fn sensor_exe(opts: &BTreeMap<String, String>) -> String {
+    opts.get("--nvidia-smi")
+        .cloned()
+        .unwrap_or_else(|| "nvidia-smi".into())
+}
+
+fn sample(items: &[String]) -> Result<(), String> {
+    let opts = arguments(
+        items,
+        &["--out", "--seconds", "--interval-ms", "--nvidia-smi"],
+    )?;
+    let path = Path::new(opts.get("--out").ok_or("sample needs --out FILE")?);
+    let secs: u64 = opts
+        .get("--seconds")
+        .ok_or("sample needs --seconds N")?
+        .parse()
+        .map_err(|_| "--seconds must be a positive integer")?;
+    if !(1..=86400).contains(&secs) {
+        return Err("--seconds must be in 1..=86400".into());
+    }
+    let sampler = telemetry::Sampler::start(
+        path.to_path_buf(),
+        sensor_exe(&opts),
+        interval(opts.get("--interval-ms"))?,
+    );
+    let count = sampler.finish_after(std::time::Duration::from_secs(secs))?;
+    println!("Saved {count} GPU device samples: {}", path.display());
+    Ok(())
+}
+
+fn telemetry_input(path: &Path) -> Result<String, String> {
+    let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    telemetry::markdown(&String::from_utf8_lossy(&data))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn run() -> Result<(), String> {
@@ -210,6 +404,7 @@ fn run() -> Result<(), String> {
     match args.next().as_deref() {
         Some("report") => report(&args.collect::<Vec<_>>()),
         Some("profile") => profile(&args.collect::<Vec<_>>()),
+        Some("sample") => sample(&args.collect::<Vec<_>>()),
         None | Some("-h" | "--help") => {
             print!("{HELP}");
             Ok(())

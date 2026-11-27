@@ -3,8 +3,11 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Kind {
     Frame,
+    Present,
+    Display,
     Pass,
     Summary,
+    StageSummary,
 }
 
 #[derive(Debug)]
@@ -14,14 +17,14 @@ pub struct Series {
 
 pub type Metrics = BTreeMap<(String, String, Kind), Series>;
 
-fn add(out: &mut Metrics, scene: &str, metric: &str, kind: Kind, value: f64) {
+pub fn add(out: &mut Metrics, scene: &str, metric: &str, kind: Kind, value: f64) {
     out.entry((scene.into(), metric.into(), kind))
         .or_insert_with(|| Series { samples: vec![] })
         .samples
         .push(value);
 }
 
-fn ms(text: &str) -> Option<f64> {
+pub fn ms(text: &str) -> Option<f64> {
     let value: f64 = text.trim().parse().ok()?;
     (value.is_finite() && value >= 0.0).then_some(value)
 }
@@ -55,7 +58,11 @@ fn import_probe(out: &mut Metrics, line: &str) -> bool {
                     out,
                     &scene,
                     &format!("{metric} ({plan})"),
-                    Kind::Summary,
+                    if metric == "trace + composite" {
+                        Kind::Summary
+                    } else {
+                        Kind::StageSummary
+                    },
                     value,
                 );
             }
@@ -128,17 +135,24 @@ pub fn parse(source: &str) -> Result<(Metrics, usize), String> {
             }
             let kind = match columns[2] {
                 "frame" => Kind::Frame,
+                "present" => Kind::Present,
+                "display" => Kind::Display,
                 "pass" => Kind::Pass,
                 "summary" => Kind::Summary,
                 _ => {
                     return Err(format!(
-                        "data row {}: kind must be frame, pass or summary",
+                        "data row {}: kind must be frame, pass, present, display or summary",
                         index
                     ));
                 }
             };
             let value = ms(columns[3])
                 .ok_or_else(|| format!("data row {}: invalid milliseconds", index))?;
+            if matches!(kind, Kind::Present | Kind::Display) && value <= 0. {
+                return Err(format!(
+                    "data row {index}: cadence intervals must be positive"
+                ));
+            }
             add(&mut out, columns[0], columns[1], kind, value);
         } else if !import_probe(&mut out, line) {
             skipped += 1;
@@ -161,10 +175,19 @@ pub fn median(values: &[f64]) -> f64 {
     }
 }
 
+pub fn mean(values: &[f64]) -> f64 {
+    let n = values.len() as f64;
+    values.iter().map(|v| v / n).sum()
+}
+
 pub fn p95(values: &[f64]) -> f64 {
+    percentile(values, 95)
+}
+
+pub fn percentile(values: &[f64], percent: usize) -> f64 {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
-    sorted[sorted.len() - 1 - sorted.len() / 20]
+    sorted[sorted.len() - 1 - sorted.len() * (100 - percent) / 100]
 }
 
 #[cfg(test)]
@@ -191,7 +214,7 @@ mod tests {
         let (got, skipped) = parse("head\nz=4.7 M, trace 310x194, transfer 439x274 × 2: trace + composite 13.047 ms/frame, pilot 1.271 ms, base 6.659 ms\nz=4.7 M, trace 160x112, transfer 0x0 × 2: trace + composite 10 ms/frame, pilot 1 ms, base 2 ms").unwrap();
         assert_eq!(got.len(), 6);
         assert_eq!(skipped, 1);
-        assert!(got.keys().all(|k| k.2 == Kind::Summary));
+        assert_eq!(got.keys().filter(|k| k.2 == Kind::StageSummary).count(), 4);
     }
 
     #[test]
