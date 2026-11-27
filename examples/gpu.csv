@@ -1,0 +1,6 @@
+scene,metric,kind,ms
+Demo 1080p,render graph,frame,15.2
+Demo 1080p,render graph,frame,16.9
+Demo 1080p,render graph,frame,18.4
+Demo 1080p,scene draw,pass,10.7
+Demo 1080p,scene draw,pass,12.5

@@ -1,0 +1,6 @@
+{
+  "hotspots": [
+    {"id":"demo.Renderer.render","share":0.31,"why_not":"synthetic example"},
+    {"id":"demo.World.tick","share":0.12}
+  ]
+}

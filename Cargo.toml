@@ -1,0 +1,9 @@
+[package]
+name = "sh-render-profiler"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Compare GPU render timings alongside Fast Anything CPU profiles"
+
+[dependencies]
+serde_json = "1"
