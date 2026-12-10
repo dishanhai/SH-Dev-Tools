@@ -24,6 +24,7 @@ LIFECYCLE = {
     "active": "sampled",
     "paused": "sampled",
     "resumed": "sampled",
+    "restarted": "sampled",
     "stopped": "stopped",
     "stale": "stale",
 }
@@ -211,8 +212,9 @@ def log_metadata(path, phase, game):
 
 def previous_session(out, game, phase):
     required = {
-        "paused": ("active", "resumed"), "resumed": ("paused",),
-        "stopped": ("active", "resumed", "paused"), "stale": ("active", "resumed", "paused"),
+        "paused": ("active", "resumed", "restarted"), "resumed": ("paused",),
+        "restarted": ("stopped",), "stopped": ("active", "resumed", "paused", "restarted"),
+        "stale": ("active", "resumed", "paused", "restarted"),
     }.get(phase)
     if required is None:
         return None
@@ -221,6 +223,16 @@ def previous_session(out, game, phase):
         if v.get("source") == "forge_observation" and v.get("game") == game and v.get("phase") in required:
             return v["samples"][-1]["window_call"]
     raise RuntimeError(f"capture a preceding {' or '.join(required)} observation first")
+
+
+def advance_identity(sample, previous, *, new_session=False, equal_seq=False):
+    if previous is None:
+        return True
+    if new_session:
+        require(sample["session_id"] != previous["session_id"], "a restarted server must have a new session UUID")
+        return True  # Sequence is scoped to a UUID and may reset for a new server run.
+    require(sample["session_id"] == previous["session_id"], "session changed during the live transition")
+    return sample["seq"] > previous["seq"] or (equal_seq and sample["seq"] == previous["seq"])
 
 
 def observe(args, exe, out):
@@ -233,7 +245,7 @@ def observe(args, exe, out):
         require(game == "integrated", "server-only Forge 1.20.1 acceptance cannot claim an integrated pause")
     logs = log_metadata(log, phase, game)
     expected = LIFECYCLE[phase]
-    minimum = 3 if phase in {"active", "paused", "resumed"} else 1
+    minimum = 3 if phase in {"active", "paused", "resumed", "restarted"} else 1
     samples, snapshot_raw = [], None
     with Client(exe, path) as client:
         until = time.monotonic() + args.timeout
@@ -244,9 +256,8 @@ def observe(args, exe, out):
                 want_zero = phase == "paused"
                 if expected != "sampled" or ((w["tick_count"] == 0) == want_zero):
                     seen = samples[-1]["window_call"] if samples else last
-                    if seen is not None:
-                        require(w["session_id"] == seen["session_id"], "session changed during the live transition")
-                    if seen is None or w["seq"] > seen["seq"] or (phase == "stale" and w["seq"] == seen["seq"]):
+                    if advance_identity(w, seen, new_session=phase == "restarted" and not samples,
+                                        equal_seq=phase == "stale"):
                         if expected in {"sampled", "stopped"}:
                             try:
                                 data = read_bounded(path / "snapshot.json", 4096)
@@ -283,7 +294,7 @@ def check_cases(args, exe, out):
     if args.from_running:
         path = Path(args.from_running)
         require(path.is_file() and path.parent.resolve() == out.resolve() and
-                (path.name.startswith("snapshot-active-") or path.name.startswith("snapshot-resumed-")),
+                path.name.startswith(("snapshot-active-", "snapshot-resumed-", "snapshot-restarted-")),
                 "use a captured running snapshot from this test evidence directory")
         raw = read_bounded(path, 4096)
         v = json.loads(raw)

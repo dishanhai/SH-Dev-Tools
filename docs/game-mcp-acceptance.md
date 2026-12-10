@@ -7,7 +7,7 @@
 - 选 Java 17、Forge 1.20.1/47.4.16 及已构建的 `shdt-tick-capture` JAR、`shdt-game-mcp` 可执行文件。记录二者 SHA‑256 和源码提交；SHA 只能识别文件，不能单独证明构建来自某次提交。
 - 新建隔离游戏配置、临时测试世界，以及两个互不包含的私有目录：`mcp-live`（由本次测试游戏写）和 `evidence`（由验收脚本写）。不要用现有存档、现有模组目录、长期环境变量或共享可写目录。
 - 只为本次游戏启动进程设置 `SHDT_MCP_DIR`，指向已存在的 `mcp-live`。测试脚本自动为它自己的 stdio 子进程提供同一个目录。不要使用 `setx` 或改全局 MCP 设置。
-- 专服只绑定 loopback，关闭 RCON、服务器查询和远端接入，仅使用已由操作者接受 EULA 的隔离测试端。单人暂停用离线、未开放 LAN 的集成服务器。已有两个进程分别写不同的 `mcp-live` 时，不可共用目录。
+- 首选已获授权的离线集成客户端入口，游戏目录新建，仅放入上面的 SHDT JAR，新建可丢弃的单人测试世界。不要连接账户、服务器、LAN、通用启动器存档或个人配置。只有已由操作者接受 EULA 的隔离专服才走专服流程，且只绑定 loopback 并关掉 RCON、查询和远端接入。不同游戏进程不可共用 `mcp-live`。
 
 ## 真游戏取证
 
@@ -28,11 +28,12 @@ $Mode = 'integrated'   # 专服改用 dedicated
 | 暂停 | 离线单人按 Esc 保持暂停，再取证 `paused` | 需有实际暂停日志；同一 UUID、至少 3 个递增 seq，仍为 `sampled`，但 `tick_count=0` 且两个时长均为 `null` |
 | 恢复 | 退出暂停菜单，再取证 `resumed` | 同一 UUID，至少 3 个新窗口恢复正的完成 Tick 数 |
 | 正常停止 | 专服从本机控制台正常停止；集成端退回标题，不改存档设置，再取证 `stopped` | 真游戏正常停止日志；同一 UUID、更新的 seq，两个工具返回 `stopped`，不带 Tick 指标 |
+| 重开测试世界 | 在同一个离线集成客户端重新打开同一个可丢弃测试世界，再取证 `restarted` | 不同于前一次正常停止的 UUID；新 UUID 内至少 3 个不同且递增的 seq，窗口恢复正的完成 Tick 数。新 UUID 的 seq 不与旧 UUID 比较 |
 | 损坏／过期 | 在独立负控目录复制早前捕获的运行样本，保持原始时间戳等至过期，再单独写截断文件 | `stale` / `invalid` 均不带指标。不修改游戏活动快照，不故意损坏游戏进程 |
 
 ```powershell
 py -3 -B tests/shdt_game_acceptance.py --mcp $Mcp --out $Evidence observe active --game $Mode --snapshot-dir $Snap --game-log $Log
-# 进入并退出真实单人暂停时，分别把 active 改为 paused 和 resumed。正常退出后改为 stopped。
+# 进入并退出真实单人暂停时，分别把 active 改为 paused 和 resumed。退出到标题后改为 stopped，重开测试世界后改为 restarted。
 # 从 evidence 选择本次真实 active/resumed 捕获的最后一份 snapshot JSON。
 py -3 -B tests/shdt_game_acceptance.py --mcp $Mcp --out $Evidence controls --from-running '<同一证据目录>\snapshot-active-....json'
 ```
@@ -55,3 +56,26 @@ py -3 -B tests/shdt_java_publisher_acceptance.py --java (Get-Command java).Sourc
 ```
 
 窗口测的是服务器 Tick START–END 所做工作，不是 TPS、客户端 FPS、GPU 帧时间或端到端延迟。
+
+## Windows 集成夹具启动
+
+仅当已有授权、使用占位身份的离线 Forge 启动参数可用时，才使用下面的准备脚本。`forge.args` 必须来自独立测试夹具，不能来自个人启动器配置。准备脚本只生成隔离参数，不启动游戏。
+
+```powershell
+# 使用新的绝对路径；不要使用个人游戏目录。
+$Root = '<本机测试根目录>\shdt-mcp-client-accept-run1'
+$Game = Join-Path $Root 'game'
+$Snap = Join-Path $Root 'mcp-live'
+$Evidence = Join-Path $Root 'evidence'
+New-Item -ItemType Directory -Path "$Game\mods", $Snap, $Evidence | Out-Null
+Copy-Item -LiteralPath '<已验证的 SHDT tick-capture JAR>' -Destination "$Game\mods\"
+py -3 -B tests/prepare_shdt_forge_client.py --template '<已授权的离线夹具>\forge.args' --game $Game
+# 在临时 PowerShell 中启动，关闭此 PowerShell 后不会保留环境设置。
+$env:SHDT_MCP_DIR = $Snap
+$env:TMP = Join-Path $Game 'runtime-tmp'
+$env:TEMP = $env:TMP
+Remove-Item Env:JAVA_TOOL_OPTIONS, Env:_JAVA_OPTIONS, Env:JDK_JAVA_OPTIONS -ErrorAction SilentlyContinue
+Start-Process -FilePath (Get-Command java).Source -ArgumentList '@forge.args' -WorkingDirectory $Game -RedirectStandardOutput "$Evidence\client.stdout.log" -RedirectStandardError "$Evidence\client.stderr.log"
+```
+
+主菜单用 `observe awaiting`，然后新建独立的创造模式超平坦世界，关闭结构生成，避免测试角色死亡干扰暂停步骤。不要开放局域网。完成取证后保存并退到标题，点击“退出游戏”，确认本次 JVM 已退出。重新打开该测试世界，或打开第二个独立测试世界，都应建立新的集成服务端 UUID。

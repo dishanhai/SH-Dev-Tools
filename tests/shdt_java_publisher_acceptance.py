@@ -8,10 +8,10 @@ import subprocess
 import tempfile
 import time
 
-from shdt_game_acceptance import Client, digest, executable_path, iso, pair, require
+from shdt_game_acceptance import Client, advance_identity, digest, executable_path, iso, pair, require
 
 
-def sample(client, status, count, expected, preceding=None):
+def sample(client, status, count, expected, preceding=None, *, new_session=False):
     rows = []
     stop_at = time.monotonic() + 12
     while len(rows) < count and time.monotonic() < stop_at:
@@ -19,9 +19,7 @@ def sample(client, status, count, expected, preceding=None):
         if row is not None:
             w = row["window_call"]
             original = rows[-1]["window_call"] if rows else preceding
-            if original is not None:
-                require(original["session_id"] == w["session_id"], "publisher unexpectedly replaced")
-            if (original is None or original["seq"] < w["seq"]) and expected(w):
+            if advance_identity(w, original, new_session=new_session and not rows) and expected(w):
                 rows.append(row)
         time.sleep(.18)
     require(len(rows) == count, f"incomplete producer fixture transition: {status}")
@@ -72,9 +70,7 @@ def run(launcher, classes, exe, out):
             stopped = sample(client, "stopped", 1, lambda w: True, resumed[-1]["window_call"])
             child = start(launcher, classes, p)
             try:
-                restarted = sample(client, "sampled", 3, positive)
-                require(restarted[0]["window_call"]["session_id"] != started[0]["window_call"]["session_id"],
-                        "fresh publisher should have a new session UUID")
+                restarted = sample(client, "sampled", 3, positive, stopped[-1]["window_call"], new_session=True)
             finally:
                 stop(child)
             stopped2 = sample(client, "stopped", 1, lambda w: True, restarted[-1]["window_call"])
