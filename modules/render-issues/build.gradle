@@ -1,0 +1,29 @@
+plugins { id 'net.minecraftforge.gradle' version '6.0.54' }
+
+version = '0.1.0'
+base { archivesName = 'shdt-render-issues-forge-1.20.1' }
+java { toolchain.languageVersion = JavaLanguageVersion.of(17) }
+
+minecraft {
+    mappings channel: 'official', version: '1.20.1'
+    runs {
+        client {
+            workingDirectory project.file('run')
+            mods { shdt_render_issues { source sourceSets.main } }
+        }
+    }
+}
+repositories { mavenCentral() }
+dependencies { minecraft 'net.minecraftforge:forge:1.20.1-47.4.16' }
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+tasks.named('jar') {
+    manifest { attributes('Implementation-Version': project.version) }
+    finalizedBy 'reobfJar'
+}
+
+tasks.register('issueSmoke', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.dishanhai.shdt.render.IssueMetadataSmoke'
+}
+tasks.named('check') { dependsOn 'issueSmoke' }

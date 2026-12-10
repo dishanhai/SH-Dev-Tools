@@ -1,0 +1,6 @@
+{"kind":"header","version":1,"threshold_us":50000,"budget_us":50000}
+{"kind":"tick","seq":1,"wall_ms":1795750000000,"elapsed_us":8100}
+{"kind":"stack","seq":2,"wall_ms":1795750000050,"elapsed_us":56000,"state":"RUNNABLE","stack":["example.ChunkWork.flush(ChunkWork.java:20)","example.Server.tick(Server.java:55)"]}
+{"kind":"tick","seq":2,"wall_ms":1795750000050,"elapsed_us":76800}
+{"kind":"tick","seq":3,"wall_ms":1795750000127,"elapsed_us":4200}
+{"kind":"end","reason":"command","dropped":0}

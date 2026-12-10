@@ -1,0 +1,24 @@
+modLoader="javafml"
+loaderVersion="[47,48)"
+license="All Rights Reserved"
+
+[[mods]]
+modId="shdt_tick_capture"
+version="${file.jarVersion}"
+displayName="SHDT Tick Capture"
+description="Exact server tick timing and bounded stall sampling for SH-Dev-Tools."
+displayTest="IGNORE_ALL_VERSION"
+
+[[dependencies.shdt_tick_capture]]
+modId="forge"
+mandatory=true
+versionRange="[47,48)"
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.shdt_tick_capture]]
+modId="minecraft"
+mandatory=true
+versionRange="[1.20.1]"
+ordering="NONE"
+side="BOTH"

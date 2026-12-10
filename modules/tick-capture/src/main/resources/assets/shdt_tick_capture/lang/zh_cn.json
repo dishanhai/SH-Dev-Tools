@@ -1,0 +1,7 @@
+{
+  "shdt.ticks.active": "正在记录服务端 tick：%s",
+  "shdt.ticks.inactive": "没有正在进行的 tick 捕获。",
+  "shdt.ticks.stopping": "正在写入最后的 tick 记录：%s",
+  "shdt.ticks.busy": "已有 tick 捕获在运行。",
+  "shdt.ticks.started": "开始记录 %s 秒，线程栈捕获阈值 %s ms：%s"
+}

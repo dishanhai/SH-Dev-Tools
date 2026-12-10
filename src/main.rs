@@ -1,19 +1,31 @@
 mod fat;
 mod gpu;
+#[cfg(windows)]
+mod gpu_pressure;
+mod low_frames;
+mod motion;
 mod presentmon;
+#[cfg(windows)]
+mod stress;
 mod telemetry;
+mod ticks;
 
 use gpu::{Kind, Metrics, median, p95};
 use std::{collections::BTreeMap, env, fmt::Write, fs, path::Path, process::ExitCode};
 
 const HELP: &str = "sh-render-profiler
-  report [--gpu FILE] [--presentmon CSV] [--pid N] [--telemetry CSV] [--baseline FILE] [--fat-report JSON] [--fps N] [--out FILE]
-  profile --capture-dir NEW_DIR [--fat EXE] [--project DIR] [--duration SECS] [--interval-ms N] [--nvidia-smi EXE] -- COMMAND [ARGS...]
+  report [--gpu FILE] [--presentmon CSV] [--pid N] [--telemetry CSV] [--ticks JSONL] [--motion-events JSONL] [--baseline FILE] [--fat-report JSON] [--fps N] [--out FILE]
+  profile --capture-dir NEW_DIR [--fat EXE] [--project DIR] [--duration SECS] [--interval-ms N] [--nvidia-smi EXE] [--fps N] -- COMMAND [ARGS...]
+  stress --capture-dir NEW_DIR [--seconds N] [--memory-mib N] [--cpu-percent N] [--cpu-workers N] [--gpu-duty N] -- COMMAND [ARGS...]
+  motion --events JSONL [--fps N] [--out FILE] [--json-out FILE] [--gate fail|complete]
+  low-frames --frames CSV [--fps N] [--context N] [--limit N] [--out FILE]
   sample --seconds N --out FILE [--interval-ms N] [--nvidia-smi EXE]
 
 GPU input: scene,metric,kind,ms CSV, or a supported GTSH probe log.
 profile launches FAT once and preserves its JSON. Set the workload to write GPU CSV to
 the SH_RENDER_GPU_CSV environment variable path for a combined report.
+An installed SHDT Forge recorder uses SH_TICK_JSONL for server tick capture.
+Motion adapters can write SH_MOTION_JSONL (see examples/motion.jsonl).
 ";
 
 fn arguments(items: &[String], allowed: &[&str]) -> Result<BTreeMap<String, String>, String> {
@@ -132,13 +144,19 @@ fn report(items: &[String]) -> Result<(), String> {
             "--presentmon",
             "--pid",
             "--telemetry",
+            "--ticks",
+            "--motion-events",
         ],
     )?;
     if !opts.contains_key("--gpu")
         && !opts.contains_key("--presentmon")
         && !opts.contains_key("--telemetry")
+        && !opts.contains_key("--ticks")
+        && !opts.contains_key("--motion-events")
     {
-        return Err("report needs --gpu, --presentmon or --telemetry".into());
+        return Err(
+            "report needs --gpu, --presentmon, --telemetry, --ticks or --motion-events".into(),
+        );
     }
     let (mut metrics, skipped) = opts
         .get("--gpu")
@@ -163,15 +181,7 @@ fn report(items: &[String]) -> Result<(), String> {
         .get("--fat-report")
         .map(|p| read(p).and_then(|b| fat::parse(&b)))
         .transpose()?;
-    let fps: f64 = opts
-        .get("--fps")
-        .map(String::as_str)
-        .unwrap_or("60")
-        .parse()
-        .map_err(|_| "--fps must be a positive number")?;
-    if !fps.is_finite() || fps <= 0. || !(1000. / fps).is_finite() {
-        return Err("--fps must be a positive finite number".into());
-    }
+    let fps = target_fps(&opts)?;
     if skipped > 0 {
         eprintln!("Skipped {skipped} non-timing log lines.");
     }
@@ -179,10 +189,59 @@ fn report(items: &[String]) -> Result<(), String> {
     if let Some(path) = opts.get("--telemetry") {
         markdown.push_str(&telemetry_input(Path::new(path))?);
     }
+    if let Some(path) = opts.get("--ticks") {
+        markdown.push_str(&ticks::file(Path::new(path))?);
+    }
+    if let Some(path) = opts.get("--motion-events") {
+        markdown.push('\n');
+        markdown.push_str(&motion::file(Path::new(path), fps)?.markdown);
+    }
     if let Some(out) = opts.get("--out") {
         write_new(Path::new(out), markdown.as_bytes())?;
     } else {
         print!("{markdown}");
+    }
+    Ok(())
+}
+
+fn target_fps(opts: &BTreeMap<String, String>) -> Result<f64, String> {
+    opts.get("--fps")
+        .map(String::as_str)
+        .unwrap_or("60")
+        .parse::<f64>()
+        .ok()
+        .filter(|fps| fps.is_finite() && *fps > 0. && (1000. / fps).is_finite())
+        .ok_or_else(|| "--fps must be a positive finite number".into())
+}
+
+fn motion_report(items: &[String]) -> Result<(), String> {
+    let opts = arguments(
+        items,
+        &["--events", "--fps", "--out", "--json-out", "--gate"],
+    )?;
+    let gate = match opts.get("--gate").map(String::as_str) {
+        None => None,
+        Some(g @ ("fail" | "complete")) => Some(g),
+        _ => return Err("--gate must be fail or complete".into()),
+    };
+    let path = opts.get("--events").ok_or("motion needs --events JSONL")?;
+    let result = motion::file(Path::new(path), target_fps(&opts)?)?;
+    if let Some(file) = opts.get("--json-out") {
+        let bytes = serde_json::to_vec_pretty(&result.data).map_err(|e| e.to_string())?;
+        write_new(Path::new(file), &bytes)?;
+    }
+    if let Some(file) = opts.get("--out") {
+        write_new(Path::new(file), result.markdown.as_bytes())?;
+    } else {
+        print!("{}", result.markdown);
+    }
+    if let Some(gate) = gate
+        && (result.failures > 0 || (gate == "complete" && result.incomplete > 0))
+    {
+        return Err(format!(
+            "motion gate {gate}: {} failures, {} coverage or observation gaps",
+            result.failures, result.incomplete
+        ));
     }
     Ok(())
 }
@@ -195,6 +254,42 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .open(path)
         .and_then(|mut file| file.write_all(bytes))
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn low_frames(items: &[String]) -> Result<(), String> {
+    let opts = arguments(
+        items,
+        &["--frames", "--fps", "--context", "--limit", "--out"],
+    )?;
+    let path = opts
+        .get("--frames")
+        .ok_or("low-frames needs --frames CSV")?;
+    let value = |key: &str, default: usize, max: usize| -> Result<usize, String> {
+        let n = opts
+            .get(key)
+            .map(|v| v.parse::<usize>())
+            .transpose()
+            .map_err(|_| format!("{key} must be an integer"))?
+            .unwrap_or(default);
+        if n == 0 || n > max {
+            return Err(format!("{key} must be 1-{max}"));
+        }
+        Ok(n)
+    };
+    let fps = target_fps(&opts)?;
+    let raw = read(path)?;
+    let out = low_frames::analyze(
+        &String::from_utf8_lossy(&raw),
+        fps,
+        value("--context", 3, 30)?,
+        value("--limit", 20, 100)?,
+    )?;
+    if let Some(file) = opts.get("--out") {
+        write_new(Path::new(file), out.as_bytes())?;
+    } else {
+        print!("{out}");
+    }
+    Ok(())
 }
 
 fn profile(items: &[String]) -> Result<(), String> {
@@ -214,9 +309,11 @@ fn profile(items: &[String]) -> Result<(), String> {
             "--project",
             "--duration",
             "--interval-ms",
+            "--fps",
             "--nvidia-smi",
         ],
     )?;
+    let fps = target_fps(&opts)?;
     let sample_interval = interval(opts.get("--interval-ms"))?;
     let dir = Path::new(
         opts.get("--capture-dir")
@@ -230,6 +327,8 @@ fn profile(items: &[String]) -> Result<(), String> {
     let dir = fs::canonicalize(dir).map_err(|e| e.to_string())?;
     let report_path = dir.join("fat.json");
     let csv = dir.join("gpu.csv");
+    let tick_capture = dir.join("ticks.jsonl");
+    let motion_capture = dir.join("motion.jsonl");
     let exe = opts
         .get("--fat")
         .map(String::as_str)
@@ -238,7 +337,14 @@ fn profile(items: &[String]) -> Result<(), String> {
     let telemetry_path = dir.join("telemetry.csv");
     let sampler =
         telemetry::Sampler::start(telemetry_path.clone(), sensor_exe(&opts), sample_interval);
-    let cpu = fat::capture(exe, project, duration, command, &report_path, &csv);
+    let cpu = fat::capture(
+        exe,
+        project,
+        duration,
+        command,
+        &report_path,
+        [&csv, &tick_capture, &motion_capture],
+    );
     let sensor = sampler
         .finish()
         .and_then(|_| telemetry_input(&telemetry_path));
@@ -259,10 +365,28 @@ fn profile(items: &[String]) -> Result<(), String> {
         );
         Metrics::new()
     };
-    let mut markdown = render(&metrics, None, Some(&cpu), 60.);
+    let mut markdown = render(&metrics, None, Some(&cpu), fps);
     match sensor {
         Ok(data) => markdown.push_str(&data),
         Err(_) => markdown.push_str("\nGPU telemetry unavailable or incomplete in this capture.\n"),
+    }
+    if tick_capture.is_file() {
+        match ticks::file(&tick_capture) {
+            Ok(data) => markdown.push_str(&data),
+            Err(error) => eprintln!("Ticks not included in report: {error}"),
+        }
+    }
+    if motion_capture.is_file() {
+        match motion::file(&motion_capture, fps) {
+            Ok(data) => {
+                markdown.push('\n');
+                markdown.push_str(&data.markdown);
+            }
+            Err(error) => {
+                eprintln!("Motion not included in report: {error}");
+                markdown.push_str("\nMotion capture was invalid; see captured motion.jsonl.\n");
+            }
+        }
     }
     let output = dir.join("report.md");
     write_new(&output, markdown.as_bytes())?;
@@ -403,8 +527,39 @@ fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
         Some("report") => report(&args.collect::<Vec<_>>()),
+        Some("motion") => motion_report(&args.collect::<Vec<_>>()),
         Some("profile") => profile(&args.collect::<Vec<_>>()),
+        Some("low-frames") => low_frames(&args.collect::<Vec<_>>()),
         Some("sample") => sample(&args.collect::<Vec<_>>()),
+        #[cfg(windows)]
+        Some("stress") => stress::run(&args.collect::<Vec<_>>()),
+        #[cfg(not(windows))]
+        Some("stress") => Err(
+            "stress requires Windows Job Objects; use report to inspect captures on this platform"
+                .into(),
+        ),
+        #[cfg(windows)]
+        Some("__stress-target") => {
+            stress::gated(|| stress::worker_target(&args.collect::<Vec<_>>()))
+        }
+        #[cfg(windows)]
+        Some("__stress-cpu") => stress::gated(|| {
+            stress::worker_cpu(
+                args.next()
+                    .unwrap_or_default()
+                    .parse()
+                    .map_err(|_| "invalid CPU worker count")?,
+            )
+        }),
+        #[cfg(windows)]
+        Some("__stress-gpu") => stress::gated(|| {
+            gpu_pressure::run(
+                args.next()
+                    .unwrap_or_default()
+                    .parse()
+                    .map_err(|_| "invalid GPU duty")?,
+            )
+        }),
         None | Some("-h" | "--help") => {
             print!("{HELP}");
             Ok(())

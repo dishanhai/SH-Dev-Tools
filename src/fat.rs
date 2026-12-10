@@ -44,11 +44,13 @@ pub fn capture(
     duration: Option<&str>,
     command: &[String],
     output: &Path,
-    gpu_csv: &Path,
+    [gpu_csv, tick_capture, motion_capture]: [&Path; 3],
 ) -> Result<Vec<Hotspot>, String> {
     let mut child = Command::new(exe);
     child
         .env("SH_RENDER_GPU_CSV", gpu_csv)
+        .env("SH_TICK_JSONL", tick_capture)
+        .env("SH_MOTION_JSONL", motion_capture)
         .args(["scan", "--json", "--dir", dir]);
     if let Some(duration) = duration {
         let seconds: u64 = duration

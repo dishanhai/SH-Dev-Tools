@@ -1,0 +1,14 @@
+scene,frame,stage,cpu_ns,gpu_ns
+demo,1,FrameStartInterval,5000000,-1
+demo,2,FrameStartInterval,5000000,-1
+demo,3,FrameStartInterval,5000000,-1
+demo,4,FrameStartInterval,5000000,-1
+demo,5,FrameStartInterval,5000000,-1
+demo,6,FrameStartInterval,5000000,-1
+demo,7,FrameStartInterval,5000000,-1
+demo,8,FrameStartInterval,5000000,-1
+demo,9,FrameStartInterval,5000000,-1
+demo,9,Refraction,4000000,12000000
+demo,10,FrameStartInterval,15000000,-1
+demo,11,FrameStartInterval,5000000,-1
+demo,12,FrameStartInterval,5000000,-1

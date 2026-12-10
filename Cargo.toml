@@ -1,6 +1,7 @@
 [package]
 name = "sh-render-profiler"
 version = "0.2.0"
+default-run = "sh-render-profiler"
 edition = "2024"
 rust-version = "1.88"
 description = "Compare GPU render timings alongside Fast Anything CPU profiles"
